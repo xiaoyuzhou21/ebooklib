@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with EbookLib.  If not, see <http://www.gnu.org/licenses/>.
 
+import codecs
 import io
 import mimetypes
 import os
@@ -41,10 +42,151 @@ def parse_string(s: str | bytes) -> etree._ElementTree:
     return tree
 
 
+# UTF-32 BOMs must be checked before UTF-16: the UTF-32-LE BOM starts with
+# the UTF-16-LE BOM.
+_BOM_ENCODINGS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+
+_XML_ENCODING_RE = re.compile(
+    rb"""^\s*<\?xml\s[^>]*?\bencoding\s*=\s*["']\s*([A-Za-z0-9._:-]+)\s*["']""",
+    re.IGNORECASE,
+)
+_META_CHARSET_RE = re.compile(
+    rb"""<meta\s[^>]*?\bcharset\s*=\s*["']?\s*([A-Za-z0-9._:-]+)""",
+    re.IGNORECASE,
+)
+
+# Only text encodings may be honoured from a declaration. This keeps names
+# such as "zip", "base64" or "rot13" (which Python also knows as codecs)
+# from being used to decode chapter bytes. Canonical codec names are
+# normalised to use "-" before the prefix check.
+_ALLOWED_ENCODING_PREFIXES = (
+    "ascii",
+    "big5",
+    "cp",
+    "euc-",
+    "gb",
+    "hz",
+    "iso2022",
+    "iso8859",
+    "johab",
+    "koi8",
+    "mac-",
+    "shift-jis",
+    "windows-",
+)
+_ALLOWED_UTF_ENCODINGS = {"utf-8", "utf-16", "utf-16-be", "utf-16-le", "utf-32", "utf-32-be", "utf-32-le"}
+
+
+def _is_allowed_text_encoding(name: str) -> bool:
+    try:
+        canonical = codecs.lookup(name).name.replace("_", "-")
+    except LookupError:
+        return False
+    if canonical.startswith("utf-"):
+        return canonical in _ALLOWED_UTF_ENCODINGS
+    return canonical.startswith(_ALLOWED_ENCODING_PREFIXES)
+
+
+def _decode_html_bytes(data: bytes, encoding: str) -> bytes:
+    """Decode ``data`` with ``encoding`` and return UTF-8 bytes for the parser.
+
+    A strict decode is tried first. For the GB family, GB18030 is tried as a
+    secondary fallback (chapters labelled GB2312/GBK in the wild frequently
+    contain characters outside the labelled subset). If every strict decode
+    fails, undecodable bytes are replaced rather than losing the whole
+    chapter, matching the HTML parser's recovery behaviour.
+    """
+    candidates = [encoding]
+    if encoding.lower().replace("_", "-") in {"gb2312", "gbk"}:
+        candidates.append("gb18030")
+    for candidate in candidates:
+        try:
+            text = data.decode(candidate)
+            break
+        except (UnicodeDecodeError, LookupError):
+            continue
+    else:
+        text = data.decode(candidates[-1], errors="replace")
+    return text.lstrip("\ufeff").encode("utf-8")
+
+
+def _detect_nul_encoding(data: bytes) -> str | None:
+    """Detect BOM-less UTF-16/UTF-32 markup from its NUL-byte pattern.
+
+    XHTML documents start with ASCII markup (``<?xml``, ``<html`` ...), so in
+    UTF-16/32 the first code units are ASCII characters padded with NUL
+    bytes. Requiring the first units to decode to ASCII markup starting with
+    ``<`` keeps arbitrary binary data from being misdetected.
+    """
+    for encoding, unit_size in (("utf-32-le", 4), ("utf-32-be", 4), ("utf-16-le", 2), ("utf-16-be", 2)):
+        sample = data[:64]
+        sample = sample[: len(sample) - (len(sample) % unit_size)]
+        if len(sample) < unit_size * 4:
+            continue
+        try:
+            text = sample.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if "\x00" in text:
+            continue
+        if all(ord(char) < 128 for char in text[:4]) and text.lstrip(" \t\r\n").startswith("<"):
+            return encoding
+    return None
+
+
+def _normalize_html_bytes(data: bytes) -> bytes:
+    """Return UTF-8 bytes for the HTML parser, honouring non-UTF-8 chapters.
+
+    EPUB 2 permits UTF-16 chapters, and some books declare legacy encodings
+    such as GBK/GB18030. Forcing UTF-8 on those bytes corrupts or empties
+    the chapter. Detection order: byte order mark, BOM-less UTF-16/32 NUL
+    pattern, then -- only if the bytes are not valid UTF-8 -- an allowlisted
+    encoding declared in the XML declaration or a ``<meta charset>`` tag.
+    Valid UTF-8 is returned unchanged, so existing books (including ones
+    whose declaration does not match their UTF-8 bytes) parse exactly as
+    before. Bytes that are neither valid UTF-8 nor covered by an allowed
+    declaration are also returned unchanged, preserving previous behaviour.
+    """
+    for bom, encoding in _BOM_ENCODINGS:
+        if data.startswith(bom):
+            return _decode_html_bytes(data, encoding)
+
+    nul_encoding = _detect_nul_encoding(data)
+    if nul_encoding is not None:
+        return _decode_html_bytes(data, nul_encoding)
+
+    head = data[:1024]
+    match = _XML_ENCODING_RE.search(head) or _META_CHARSET_RE.search(head)
+    if match is None:
+        return data
+    declared = match.group(1).decode("ascii")
+    if not _is_allowed_text_encoding(declared):
+        return data
+    if codecs.lookup(declared).name in {"ascii", "utf-8"}:
+        return data
+
+    # A declaration is only honoured for bytes that are not valid UTF-8, so
+    # books whose UTF-8 bytes carry a stale declaration keep parsing as-is.
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _decode_html_bytes(data, declared)
+    return data
+
+
 def parse_html_string(s: str | bytes):
     from lxml import html
 
     utf8_parser = html.HTMLParser(encoding="utf-8")
+
+    if isinstance(s, bytes):
+        s = _normalize_html_bytes(s)
 
     try:
         html_tree = html.document_fromstring(s, parser=utf8_parser)
